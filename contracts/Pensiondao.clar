@@ -8,6 +8,10 @@
 (define-constant ERR_ALREADY_VOTED (err u106))
 (define-constant ERR_VOTING_PERIOD_ENDED (err u107))
 (define-constant ERR_PROPOSAL_NOT_PASSED (err u108))
+(define-constant ERR_INVALID_STRATEGY (err u109))
+(define-constant ERR_ALLOCATION_EXCEEDS_FUND (err u110))
+(define-constant ERR_INSUFFICIENT_STRATEGY_BALANCE (err u111))
+(define-constant ERR_INVALID_PERFORMANCE_DATA (err u112))
 
 (define-constant RETIREMENT_AGE_BLOCKS u1051200)
 (define-constant MIN_CONTRIBUTION u1000000)
@@ -16,6 +20,9 @@
 (define-data-var total-fund uint u0)
 (define-data-var proposal-counter uint u0)
 (define-data-var fund-manager principal CONTRACT_OWNER)
+(define-data-var strategy-counter uint u0)
+(define-data-var total-allocated-funds uint u0)
+(define-data-var performance-update-block uint u0)
 
 (define-map member-contributions principal uint)
 (define-map member-join-block principal uint)
@@ -36,6 +43,29 @@
 })
 
 (define-map proposal-votes {proposal-id: uint, voter: principal} bool)
+
+(define-map investment-strategies uint {
+    name: (string-ascii 50),
+    description: (string-ascii 200),
+    allocated-amount: uint,
+    current-value: uint,
+    target-allocation: uint,
+    risk-level: uint,
+    created-block: uint,
+    last-update-block: uint,
+    total-returns: uint,
+    active: bool
+})
+
+(define-map member-strategy-allocations {member: principal, strategy-id: uint} uint)
+
+(define-map strategy-performance-history uint {
+    previous-value: uint,
+    current-value: uint,
+    performance-change: int,
+    update-block: uint,
+    roi-percentage: uint
+})
 
 (define-public (contribute (amount uint))
     (begin
@@ -165,3 +195,192 @@
 
 (define-read-only (has-voted (proposal-id uint) (voter principal))
     (is-some (map-get? proposal-votes {proposal-id: proposal-id, voter: voter})))
+
+(define-public (create-investment-strategy (name (string-ascii 50)) (description (string-ascii 200)) (target-allocation uint) (risk-level uint))
+    (let ((strategy-id (+ (var-get strategy-counter) u1)))
+        (asserts! (is-eq tx-sender (var-get fund-manager)) ERR_NOT_AUTHORIZED)
+        (asserts! (and (>= risk-level u1) (<= risk-level u10)) ERR_INVALID_STRATEGY)
+        (asserts! (<= target-allocation u100) ERR_INVALID_STRATEGY)
+        (map-set investment-strategies strategy-id {
+            name: name,
+            description: description,
+            allocated-amount: u0,
+            current-value: u0,
+            target-allocation: target-allocation,
+            risk-level: risk-level,
+            created-block: stacks-block-height,
+            last-update-block: stacks-block-height,
+            total-returns: u0,
+            active: true
+        })
+        (var-set strategy-counter strategy-id)
+        (ok strategy-id)))
+
+(define-public (allocate-funds-to-strategy (strategy-id uint) (amount uint))
+    (let ((strategy (unwrap! (map-get? investment-strategies strategy-id) ERR_INVALID_STRATEGY))
+          (available-funds (- (var-get total-fund) (var-get total-allocated-funds))))
+        (asserts! (is-eq tx-sender (var-get fund-manager)) ERR_NOT_AUTHORIZED)
+        (asserts! (get active strategy) ERR_INVALID_STRATEGY)
+        (asserts! (<= amount available-funds) ERR_ALLOCATION_EXCEEDS_FUND)
+        (map-set investment-strategies strategy-id (merge strategy {
+            allocated-amount: (+ (get allocated-amount strategy) amount),
+            current-value: (+ (get current-value strategy) amount),
+            last-update-block: stacks-block-height
+        }))
+        (var-set total-allocated-funds (+ (var-get total-allocated-funds) amount))
+        (ok amount)))
+
+(define-public (update-strategy-performance (strategy-id uint) (new-value uint))
+    (let ((strategy (unwrap! (map-get? investment-strategies strategy-id) ERR_INVALID_STRATEGY))
+          (previous-value (get current-value strategy))
+          (performance-change (- (to-int new-value) (to-int previous-value)))
+          (roi-calc (if (> previous-value u0) (/ (* (- new-value previous-value) u10000) previous-value) u0)))
+        (asserts! (is-eq tx-sender (var-get fund-manager)) ERR_NOT_AUTHORIZED)
+        (asserts! (get active strategy) ERR_INVALID_STRATEGY)
+        (asserts! (> new-value u0) ERR_INVALID_PERFORMANCE_DATA)
+        (map-set strategy-performance-history strategy-id {
+            previous-value: previous-value,
+            current-value: new-value,
+            performance-change: performance-change,
+            update-block: stacks-block-height,
+            roi-percentage: roi-calc
+        })
+        (map-set investment-strategies strategy-id (merge strategy {
+            current-value: new-value,
+            last-update-block: stacks-block-height,
+            total-returns: (if (> new-value (get allocated-amount strategy)) 
+                            (- new-value (get allocated-amount strategy)) 
+                            u0)
+        }))
+        (var-set performance-update-block stacks-block-height)
+        (ok roi-calc)))
+
+(define-public (rebalance-strategy (strategy-id uint) (new-allocation uint))
+    (let ((strategy (unwrap! (map-get? investment-strategies strategy-id) ERR_INVALID_STRATEGY))
+          (current-allocation (get allocated-amount strategy))
+          (adjustment (if (> new-allocation current-allocation) 
+                         (- new-allocation current-allocation) 
+                         u0))
+          (reduction (if (< new-allocation current-allocation) 
+                        (- current-allocation new-allocation) 
+                        u0))
+          (available-funds (- (var-get total-fund) (var-get total-allocated-funds))))
+        (asserts! (is-eq tx-sender (var-get fund-manager)) ERR_NOT_AUTHORIZED)
+        (asserts! (get active strategy) ERR_INVALID_STRATEGY)
+        (if (> adjustment u0)
+            (asserts! (<= adjustment available-funds) ERR_ALLOCATION_EXCEEDS_FUND)
+            true)
+        (if (> reduction u0)
+            (asserts! (<= reduction current-allocation) ERR_INSUFFICIENT_STRATEGY_BALANCE)
+            true)
+        (map-set investment-strategies strategy-id (merge strategy {
+            allocated-amount: new-allocation,
+            current-value: (if (> new-allocation current-allocation)
+                             (+ (get current-value strategy) adjustment)
+                             (- (get current-value strategy) reduction)),
+            last-update-block: stacks-block-height
+        }))
+        (var-set total-allocated-funds (if (> adjustment u0)
+                                         (+ (var-get total-allocated-funds) adjustment)
+                                         (- (var-get total-allocated-funds) reduction)))
+        (ok new-allocation)))
+
+(define-public (allocate-member-to-strategy (member principal) (strategy-id uint) (amount uint))
+    (let ((strategy (unwrap! (map-get? investment-strategies strategy-id) ERR_INVALID_STRATEGY))
+          (member-contribution (default-to u0 (map-get? member-contributions member)))
+          (current-member-allocation (default-to u0 (map-get? member-strategy-allocations {member: member, strategy-id: strategy-id}))))
+        (asserts! (is-eq tx-sender (var-get fund-manager)) ERR_NOT_AUTHORIZED)
+        (asserts! (get active strategy) ERR_INVALID_STRATEGY)
+        (asserts! (> member-contribution u0) ERR_NOT_AUTHORIZED)
+        (asserts! (<= (+ current-member-allocation amount) member-contribution) ERR_ALLOCATION_EXCEEDS_FUND)
+        (map-set member-strategy-allocations {member: member, strategy-id: strategy-id} (+ current-member-allocation amount))
+        (ok amount)))
+
+(define-public (deactivate-strategy (strategy-id uint))
+    (let ((strategy (unwrap! (map-get? investment-strategies strategy-id) ERR_INVALID_STRATEGY)))
+        (asserts! (is-eq tx-sender (var-get fund-manager)) ERR_NOT_AUTHORIZED)
+        (map-set investment-strategies strategy-id (merge strategy {active: false}))
+        (ok true)))
+
+(define-read-only (get-investment-strategy (strategy-id uint))
+    (map-get? investment-strategies strategy-id))
+
+(define-read-only (get-strategy-performance (strategy-id uint))
+    (map-get? strategy-performance-history strategy-id))
+
+(define-read-only (get-member-portfolio (member principal))
+    (let ((total-contribution (default-to u0 (map-get? member-contributions member))))
+        (ok {
+            total-contribution: total-contribution,
+            strategy-allocations: (get-member-strategy-list member),
+            portfolio-performance: (calculate-member-portfolio-performance member)
+        })))
+
+(define-read-only (get-member-strategy-allocation (member principal) (strategy-id uint))
+    (default-to u0 (map-get? member-strategy-allocations {member: member, strategy-id: strategy-id})))
+
+(define-read-only (get-portfolio-summary)
+    (ok {
+        total-fund: (var-get total-fund),
+        total-allocated: (var-get total-allocated-funds),
+        unallocated-funds: (- (var-get total-fund) (var-get total-allocated-funds)),
+        total-strategies: (var-get strategy-counter),
+        last-performance-update: (var-get performance-update-block),
+        overall-performance: (calculate-overall-portfolio-performance)
+    }))
+
+(define-read-only (get-strategy-stats (strategy-id uint))
+    (match (map-get? investment-strategies strategy-id)
+        strategy (ok {
+            basic-info: strategy,
+            performance: (map-get? strategy-performance-history strategy-id),
+            allocation-percentage: (if (> (var-get total-allocated-funds) u0)
+                                     (/ (* (get allocated-amount strategy) u10000) (var-get total-allocated-funds))
+                                     u0)
+        })
+        ERR_INVALID_STRATEGY))
+
+(define-read-only (get-member-strategy-list (member principal))
+    (list 
+        (get-member-strategy-allocation member u1)
+        (get-member-strategy-allocation member u2)
+        (get-member-strategy-allocation member u3)
+        (get-member-strategy-allocation member u4)
+        (get-member-strategy-allocation member u5)))
+
+(define-read-only (calculate-member-portfolio-performance (member principal))
+    (let ((total-contribution (default-to u0 (map-get? member-contributions member))))
+        (if (> total-contribution u0)
+            (let ((strategy-1-alloc (get-member-strategy-allocation member u1))
+                  (strategy-2-alloc (get-member-strategy-allocation member u2))
+                  (strategy-3-alloc (get-member-strategy-allocation member u3))
+                  (strategy-4-alloc (get-member-strategy-allocation member u4))
+                  (strategy-5-alloc (get-member-strategy-allocation member u5)))
+                (+ (calculate-strategy-member-value member u1 strategy-1-alloc)
+                   (+ (calculate-strategy-member-value member u2 strategy-2-alloc)
+                      (+ (calculate-strategy-member-value member u3 strategy-3-alloc)
+                         (+ (calculate-strategy-member-value member u4 strategy-4-alloc)
+                            (calculate-strategy-member-value member u5 strategy-5-alloc))))))
+            u0)))
+
+(define-read-only (calculate-strategy-member-value (member principal) (strategy-id uint) (allocation uint))
+    (match (map-get? investment-strategies strategy-id)
+        strategy (if (and (> allocation u0) (> (get allocated-amount strategy) u0))
+                    (/ (* allocation (get current-value strategy)) (get allocated-amount strategy))
+                    allocation)
+        allocation))
+
+(define-read-only (calculate-overall-portfolio-performance)
+    (let ((total-allocated (var-get total-allocated-funds)))
+        (if (> total-allocated u0)
+            (let ((strategy-1 (default-to {allocated-amount: u0, current-value: u0, name: "", description: "", target-allocation: u0, risk-level: u0, created-block: u0, last-update-block: u0, total-returns: u0, active: false} (map-get? investment-strategies u1)))
+                  (strategy-2 (default-to {allocated-amount: u0, current-value: u0, name: "", description: "", target-allocation: u0, risk-level: u0, created-block: u0, last-update-block: u0, total-returns: u0, active: false} (map-get? investment-strategies u2)))
+                  (strategy-3 (default-to {allocated-amount: u0, current-value: u0, name: "", description: "", target-allocation: u0, risk-level: u0, created-block: u0, last-update-block: u0, total-returns: u0, active: false} (map-get? investment-strategies u3)))
+                  (strategy-4 (default-to {allocated-amount: u0, current-value: u0, name: "", description: "", target-allocation: u0, risk-level: u0, created-block: u0, last-update-block: u0, total-returns: u0, active: false} (map-get? investment-strategies u4)))
+                  (strategy-5 (default-to {allocated-amount: u0, current-value: u0, name: "", description: "", target-allocation: u0, risk-level: u0, created-block: u0, last-update-block: u0, total-returns: u0, active: false} (map-get? investment-strategies u5))))
+                (+ (get current-value strategy-1)
+                   (+ (get current-value strategy-2)
+                      (+ (get current-value strategy-3)
+                         (+ (get current-value strategy-4)
+                            (get current-value strategy-5))))))
+            u0)))
