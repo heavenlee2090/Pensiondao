@@ -12,10 +12,21 @@
 (define-constant ERR_ALLOCATION_EXCEEDS_FUND (err u110))
 (define-constant ERR_INSUFFICIENT_STRATEGY_BALANCE (err u111))
 (define-constant ERR_INVALID_PERFORMANCE_DATA (err u112))
+(define-constant ERR_SELF_REFERRAL (err u113))
+(define-constant ERR_ALREADY_REFERRED (err u114))
+(define-constant ERR_REFERRER_NOT_FOUND (err u115))
+(define-constant ERR_INVALID_REFERRAL_CODE (err u116))
+(define-constant ERR_REFERRAL_BONUS_CLAIMED (err u117))
 
 (define-constant RETIREMENT_AGE_BLOCKS u1051200)
 (define-constant MIN_CONTRIBUTION u1000000)
 (define-constant VOTING_PERIOD u1440)
+(define-constant REFERRAL_BONUS_TIER_1 u50000)
+(define-constant REFERRAL_BONUS_TIER_2 u100000)
+(define-constant REFERRAL_BONUS_TIER_3 u200000)
+(define-constant REFERRAL_PERCENTAGE_TIER_1 u5)
+(define-constant REFERRAL_PERCENTAGE_TIER_2 u7)
+(define-constant REFERRAL_PERCENTAGE_TIER_3 u10)
 
 (define-data-var total-fund uint u0)
 (define-data-var proposal-counter uint u0)
@@ -23,6 +34,8 @@
 (define-data-var strategy-counter uint u0)
 (define-data-var total-allocated-funds uint u0)
 (define-data-var performance-update-block uint u0)
+(define-data-var referral-counter uint u0)
+(define-data-var total-referral-rewards uint u0)
 
 (define-map member-contributions principal uint)
 (define-map member-join-block principal uint)
@@ -65,6 +78,37 @@
     performance-change: int,
     update-block: uint,
     roi-percentage: uint
+})
+
+(define-map member-referrals principal {
+    referrer: principal,
+    referral-code: uint,
+    join-block: uint,
+    bonus-claimed: bool,
+    active: bool
+})
+
+(define-map referrer-stats principal {
+    total-referrals: uint,
+    active-referrals: uint,
+    total-bonuses-earned: uint,
+    referral-tier: uint,
+    last-bonus-claim: uint
+})
+
+(define-map referral-codes uint {
+    owner: principal,
+    created-block: uint,
+    usage-count: uint,
+    max-usage: uint,
+    active: bool
+})
+
+(define-map referral-rewards {referrer: principal, referee: principal} {
+    bonus-amount: uint,
+    percentage-earned: uint,
+    claim-block: uint,
+    claimed: bool
 })
 
 (define-public (contribute (amount uint))
@@ -384,3 +428,181 @@
                          (+ (get current-value strategy-4)
                             (get current-value strategy-5))))))
             u0)))
+
+(define-public (create-referral-code (max-usage uint))
+    (let ((code-id (+ (var-get referral-counter) u1)))
+        (asserts! (> max-usage u0) ERR_INVALID_AMOUNT)
+        (asserts! (> (default-to u0 (map-get? member-contributions tx-sender)) u0) ERR_NOT_AUTHORIZED)
+        (map-set referral-codes code-id {
+            owner: tx-sender,
+            created-block: stacks-block-height,
+            usage-count: u0,
+            max-usage: max-usage,
+            active: true
+        })
+        (var-set referral-counter code-id)
+        (ok code-id)))
+
+(define-public (join-with-referral (amount uint) (referral-code uint))
+    (let ((code-data (unwrap! (map-get? referral-codes referral-code) ERR_INVALID_REFERRAL_CODE))
+          (referrer (get owner code-data))
+          (current-contribution (default-to u0 (map-get? member-contributions tx-sender))))
+        (asserts! (>= amount MIN_CONTRIBUTION) ERR_INVALID_AMOUNT)
+        (asserts! (not (is-eq tx-sender referrer)) ERR_SELF_REFERRAL)
+        (asserts! (get active code-data) ERR_INVALID_REFERRAL_CODE)
+        (asserts! (< (get usage-count code-data) (get max-usage code-data)) ERR_INVALID_REFERRAL_CODE)
+        (asserts! (is-eq current-contribution u0) ERR_ALREADY_REFERRED)
+        (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+        (map-set member-contributions tx-sender amount)
+        (map-set member-join-block tx-sender stacks-block-height)
+        (map-set member-voting-power tx-sender (/ amount u1000000))
+        (map-set member-referrals tx-sender {
+            referrer: referrer,
+            referral-code: referral-code,
+            join-block: stacks-block-height,
+            bonus-claimed: false,
+            active: true
+        })
+        (map-set referral-codes referral-code (merge code-data {
+            usage-count: (+ (get usage-count code-data) u1)
+        }))
+        (let ((referrer-current-stats (default-to {total-referrals: u0, active-referrals: u0, total-bonuses-earned: u0, referral-tier: u1, last-bonus-claim: u0} (map-get? referrer-stats referrer))))
+            (map-set referrer-stats referrer (merge referrer-current-stats {
+                total-referrals: (+ (get total-referrals referrer-current-stats) u1),
+                active-referrals: (+ (get active-referrals referrer-current-stats) u1)
+            })))
+        (var-set total-fund (+ (var-get total-fund) amount))
+        (ok amount)))
+
+(define-public (claim-referral-bonus (referee principal))
+    (let ((referral-data (unwrap! (map-get? member-referrals referee) ERR_REFERRER_NOT_FOUND))
+          (referrer (get referrer referral-data))
+          (referee-contribution (default-to u0 (map-get? member-contributions referee)))
+          (referrer-stats-current (default-to {total-referrals: u0, active-referrals: u0, total-bonuses-earned: u0, referral-tier: u1, last-bonus-claim: u0} (map-get? referrer-stats referrer))))
+        (asserts! (is-eq tx-sender referrer) ERR_NOT_AUTHORIZED)
+        (asserts! (not (get bonus-claimed referral-data)) ERR_REFERRAL_BONUS_CLAIMED)
+        (asserts! (> referee-contribution u0) ERR_INSUFFICIENT_BALANCE)
+        (let ((tier (calculate-referrer-tier referrer))
+              (bonus-amount (calculate-referral-bonus referee-contribution tier))
+              (percentage-bonus (calculate-percentage-bonus tier)))
+            (try! (as-contract (stx-transfer? bonus-amount tx-sender referrer)))
+            (map-set member-referrals referee (merge referral-data {bonus-claimed: true}))
+            (map-set referrer-stats referrer (merge referrer-stats-current {
+                total-bonuses-earned: (+ (get total-bonuses-earned referrer-stats-current) bonus-amount),
+                referral-tier: tier,
+                last-bonus-claim: stacks-block-height
+            }))
+            (map-set referral-rewards {referrer: referrer, referee: referee} {
+                bonus-amount: bonus-amount,
+                percentage-earned: percentage-bonus,
+                claim-block: stacks-block-height,
+                claimed: true
+            })
+            (var-set total-referral-rewards (+ (var-get total-referral-rewards) bonus-amount))
+            (ok bonus-amount))))
+
+(define-public (update-referral-tier (member principal))
+    (let ((current-stats (default-to {total-referrals: u0, active-referrals: u0, total-bonuses-earned: u0, referral-tier: u1, last-bonus-claim: u0} (map-get? referrer-stats member)))
+          (new-tier (calculate-referrer-tier member)))
+        (asserts! (> (default-to u0 (map-get? member-contributions tx-sender)) u0) ERR_NOT_AUTHORIZED)
+        (map-set referrer-stats member (merge current-stats {referral-tier: new-tier}))
+        (ok new-tier)))
+
+(define-public (deactivate-referral-code (code-id uint))
+    (let ((code-data (unwrap! (map-get? referral-codes code-id) ERR_INVALID_REFERRAL_CODE)))
+        (asserts! (is-eq tx-sender (get owner code-data)) ERR_NOT_AUTHORIZED)
+        (map-set referral-codes code-id (merge code-data {active: false}))
+        (ok true)))
+
+(define-public (bulk-reward-active-referrers (bonus-pool uint))
+    (let ((pool-per-referrer (/ bonus-pool u10)))
+        (asserts! (is-eq tx-sender (var-get fund-manager)) ERR_NOT_AUTHORIZED)
+        (asserts! (<= bonus-pool (var-get total-fund)) ERR_INSUFFICIENT_BALANCE)
+        (var-set total-referral-rewards (+ (var-get total-referral-rewards) bonus-pool))
+        (var-set total-fund (- (var-get total-fund) bonus-pool))
+        (ok pool-per-referrer)))
+
+(define-read-only (get-referral-info (member principal))
+    (map-get? member-referrals member))
+
+(define-read-only (get-referrer-stats (member principal))
+    (map-get? referrer-stats member))
+
+(define-read-only (get-referral-code-info (code-id uint))
+    (map-get? referral-codes code-id))
+
+(define-read-only (get-referral-reward (referrer principal) (referee principal))
+    (map-get? referral-rewards {referrer: referrer, referee: referee}))
+
+(define-read-only (get-referral-summary)
+    (ok {
+        total-referral-codes: (var-get referral-counter),
+        total-referral-rewards: (var-get total-referral-rewards),
+        tier-1-bonus: REFERRAL_BONUS_TIER_1,
+        tier-2-bonus: REFERRAL_BONUS_TIER_2,
+        tier-3-bonus: REFERRAL_BONUS_TIER_3
+    }))
+
+(define-read-only (calculate-referrer-tier (member principal))
+    (let ((stats (default-to {total-referrals: u0, active-referrals: u0, total-bonuses-earned: u0, referral-tier: u1, last-bonus-claim: u0} (map-get? referrer-stats member)))
+          (active-refs (get active-referrals stats)))
+        (if (>= active-refs u10)
+            u3
+            (if (>= active-refs u5)
+                u2
+                u1))))
+
+(define-read-only (calculate-referral-bonus (contribution-amount uint) (tier uint))
+    (if (is-eq tier u3)
+        REFERRAL_BONUS_TIER_3
+        (if (is-eq tier u2)
+            REFERRAL_BONUS_TIER_2
+            REFERRAL_BONUS_TIER_1)))
+
+(define-read-only (calculate-percentage-bonus (tier uint))
+    (if (is-eq tier u3)
+        REFERRAL_PERCENTAGE_TIER_3
+        (if (is-eq tier u2)
+            REFERRAL_PERCENTAGE_TIER_2
+            REFERRAL_PERCENTAGE_TIER_1)))
+
+(define-read-only (get-member-referral-potential (member principal))
+    (let ((contribution (default-to u0 (map-get? member-contributions member)))
+          (tier (calculate-referrer-tier member)))
+        (ok {
+            current-tier: tier,
+            next-tier-requirement: (if (is-eq tier u1) u5 (if (is-eq tier u2) u10 u10)),
+            potential-bonus: (calculate-referral-bonus contribution tier),
+            percentage-bonus: (calculate-percentage-bonus tier)
+        })))
+
+(define-read-only (get-referral-leaderboard)
+    (ok {
+        total-active-referrers: (var-get referral-counter),
+        total-rewards-distributed: (var-get total-referral-rewards),
+        tier-1-count: u0,
+        tier-2-count: u0,
+        tier-3-count: u0,
+        average-referrals-per-member: (if (> (var-get referral-counter) u0)
+                                        (/ (var-get total-referral-rewards) (var-get referral-counter))
+                                        u0)
+    }))
+
+(define-read-only (estimate-referral-impact (new-member-contribution uint) (referrer principal))
+    (let ((referrer-tier (calculate-referrer-tier referrer))
+          (estimated-bonus (calculate-referral-bonus new-member-contribution referrer-tier))
+          (fund-growth-percentage (/ (* new-member-contribution u10000) (var-get total-fund))))
+        (ok {
+            referrer-bonus: estimated-bonus,
+            fund-growth-impact: fund-growth-percentage,
+            new-voting-power: (/ new-member-contribution u1000000),
+            referrer-tier: referrer-tier
+        })))
+
+
+
+
+
+
+
+    
